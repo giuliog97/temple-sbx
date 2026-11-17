@@ -1,4 +1,5 @@
 [submodule "deps/libkrun"]
 	path = deps/libkrun
 	url = https://github.com/libkrun/libkrun.git
+	branch = main
 	shallow = true
