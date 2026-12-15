@@ -1,15 +1,10 @@
 // Package krun assembles and boots a microVM with libkrun.
 //
-// Run follows the steps in deps/libkrun/docs/vm-lifecycle.md.
-// If the guest powers off, libkrun exits the whole process.
-//
 // API reference: deps/libkrun/include/libkrun.h, libkrun_init.h.
 package krun
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../../deps/libkrun/include
-#cgo pkg-config: libkrun
-#cgo LDFLAGS: -lkrun_init
+#cgo pkg-config: libkrun libkrun_init
 
 #include <stdlib.h>
 #include <libkrun.h>
@@ -21,8 +16,9 @@ import "fmt"
 
 // Config describes the VM to boot and the command to run inside it.
 type Config struct {
-	RootfsDir string   // host directory that becomes the guest's "/"
-	Args      []string // program (and its arguments) to run inside the guest
+	RootfsDir string
+	Args      []string
+	Env       []string
 	VCPUs     uint8
 	RAMMiB    uint32
 }
@@ -34,7 +30,7 @@ func Run(cfg Config) error {
 		return err
 	}
 
-	overlay, err := setupInit(cfg.Args, payload)
+	overlay, err := setupInit(cfg, payload)
 	if err != nil {
 		return err
 	}
@@ -63,13 +59,19 @@ func loadPayload() (C.KrunPayload, error) {
 	return payload, nil
 }
 
-// setupInit injects krun-init (running args) into a new overlay and the payload's cmdline.
-func setupInit(args []string, payload C.KrunPayload) (C.KrunFsOverlay, error) {
+// setupInit injects krun-init (args + env) into a new overlay and the payload's cmdline.
+func setupInit(cfg Config, payload C.KrunPayload) (C.KrunFsOverlay, error) {
 	var ie C.KrunInitError
 	b := C.krun_init_config_builder()
-	for _, a := range args {
+
+	for _, a := range cfg.Args {
 		C.krun_init_builder_arg(&b, str(a))
 	}
+
+	for _, v := range cfg.Env {
+		C.krun_init_builder_env_var(&b, str(v))
+	}
+
 	C.krun_init_builder_workdir(&b, str("/"))
 	initConfig := C.krun_init_builder_build(&b)
 

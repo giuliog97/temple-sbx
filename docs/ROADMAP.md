@@ -1,161 +1,157 @@
 # temple-sbx roadmap
 
-VM-based coding-agent sandbox. Linux first; macOS in v0.8. See [DESIGN.md](DESIGN.md) for the architecture.
+An open-source alternative to Docker Sandboxes that runs coding agents in `libkrun` microVMs. Linux first; macOS after 1.0. See [DESIGN.md](DESIGN.md) for the target design.
+
+Each version is a small step that works end to end; harder hardening comes once something runs. Early versions are previews: v0.3 gives the agent its real API key (fixed in v0.4), and `run` and `vmm` are only confined from v0.6.
 
 | Version | Goal |
 | --- | --- |
-| [v0.1](#v01-run-an-agent-in-a-vm) | Agent in a VM, no guest networking |
-| [v0.2](#v02-network-and-credentials) | Filtered networking and host-side credentials |
-| [v0.3](#v03-persistent-sandboxes) | Detached, persistent sandboxes |
-| [v0.4](#v04-host-isolation) | Host process confinement |
-| [v0.5](#v05-sandbox-management) | Sandbox and image management |
-| [v0.6](#v06-ports-and-local-models) | Port forwarding and local inference |
-| [v0.7](#v07-tui) | Terminal dashboard |
-| [v0.8](#v08-macos) | Apple Silicon support |
-| [v1.0](#v10-stable) | Stable, installable release |
+| [v0.1](#v01-shell-on-disk-images) | Ubuntu shell in a VM, booted from disk images with a copied workspace |
+| [v0.2](#v02-keep-your-work) | Sandboxes that keep their disks, with `cp`, `ls` and `rm` |
+| [v0.3](#v03-codex-and-network-preview) | Codex with network access (preview: real API key in the guest) |
+| [v0.4](#v04-allowlist-and-secrets) | Network allowlist and host-side secrets |
+| [v0.5](#v05-background-sandboxes) | Background sandboxes with activity states, `stop` and `exec` |
+| [v0.6](#v06-host-isolation) | Full confinement of `run` and `vmm` |
+| [v0.7](#v07-claude-code-and-logins) | Claude Code and ChatGPT/Claude subscription logins |
+| [v0.8](#v08-ports-and-local-models) | Port publishing and host model servers |
+| [v0.9](#v09-notifications-and-tui) | Notifications and a Bubble Tea dashboard |
+| [v1.0](#v10-stable) | `install.sh` release and security review |
 
-## v0.1: Run an agent in a VM
+## v0.1: Shell on disk images
 
-`temple-sbx run codex --dir ~/demo` launches Codex in a foreground VM without networking.
+`temple-sbx run shell ~/demo` boots the official `ubuntu:24.04` image from a disk, with a copy of `~/demo` in `/home/agent/workspace` and no networking. Nothing on the host is mounted into the guest. Preview: the workspace is thrown away when the shell exits (v0.2 keeps it).
 
-### VM and CLI
+- [x] VM boot | Boot the bundled kernel with krun-init as PID 1 (`internal/krun`).
+- [x] OCI images | Pull images and cache extracted root filesystems by digest under `os.UserCacheDir()` (`internal/image`).
+- [x] Ubuntu image | Switch `main.go` from `fedora:latest` to `docker.io/library/ubuntu:24.04`, run `/bin/bash`, and pass the image's `Env` to krun-init (`krun_init_builder_env_var`) so `PATH` is set.
+- [ ] Run command | Replace `main.go` with Cobra `run <target> [path]`, where the `shell` target is the Ubuntu image above, plus `--cpus` and `--memory`. Still boots from the virtio-fs root for now.
+- [ ] Disk-only boot | Build `rootfs.img` from the extracted root with a plain `mke2fs -t ext4 -d <dir>` (sparse file with a few GiB free) and boot from it: an empty root (`krun_fs_device_new_null`) carries only the krun-init overlay, `rootfs.img` is attached with `krun_block_device_new`, and krun-init switches to it (`krun_init_builder_set_root_disk_remount`). Do this early: it proves the bundled kernel can boot ext4 from virtio-blk.
+- [ ] Root disk ownership | Set owner, group and mode (including setuid bits) of every file from the tar headers with a generated `debugfs -w` script, skip device nodes, and reject path and symlink escapes while extracting. Cache `rootfs.img` by image digest; the extracted folder becomes temporary. Unit-test the path checks and the script generation.
+- [ ] Guest user | Add `agent` (`1000:1000`, home `/home/agent`) to `/etc/passwd` and `/etc/group` before building the disk, and start the shell as `agent` with `setpriv --reuid=1000 --regid=1000 --init-groups`, since krun-init always starts its workload as root (replaced in v0.5).
+- [ ] Workspace disk | Copy the given path (or `.`, refusing `~` and `/`) into `workspace.img`, owned by `1000:1000` with a few GiB free, skipping `.git/hooks`, `.env*`, `*.pem`, `*.key` and `id_*` SSH keys. Mount it at `/home/agent/workspace` (`krun_init_builder_mount`) and start the shell there. Unit-test the skip list.
+- [ ] Preflight checks | Clear errors before booting when `/dev/kvm` is missing or not accessible, or `mke2fs` or `debugfs` isn't installed.
 
-- [x] **VM boot.** Boot the bundled kernel with krun-init as PID 1.
-- [x] **OCI images.** Pull images and cache extracted root filesystems by digest.
-- [ ] **OCI startup configuration.** Replace the hardcoded shell in `main.go` with `Entrypoint`, `Cmd`, `Env` and `WorkingDir` from `img.ConfigFile()`.
-  - Use `krun_init_builder_args`, `_env` and `_workdir`. `from_oci_json` expects an OCI runtime config. Retain the init config for the VM lifetime.
-- [ ] **Run command.** Add Cobra `run <image> [-- command]`. Arguments after `--` replace `Cmd`, retaining `Entrypoint`. Map `--cpus` and `--memory` to `krun.Config`; accept `--dir` for folder sharing.
-- [ ] **Preflight checks.** Report missing or inaccessible `/dev/kvm` and missing libkrun/libkrunfw. Verify loader diagnostics; add a launcher only if needed for actionable library errors.
+**Release check:** `temple-sbx run shell ~/demo` boots offline; `id` shows `agent`; `/etc/shadow` is owned by `0:0`; `/home/agent/workspace` holds the files from `~/demo` (without `.env`) owned by `agent`, and changing them leaves `~/demo` untouched. `run shell` from `~` is refused. A second run reuses the cached root disk.
 
-### Agent rootfs and identity
+**References:** [VM lifecycle][lifecycle], [krun-init][init], [Building libkrun][build], [libkrun headers][headers].
 
-- [ ] **Rootfs ownership.** Preserve image UID/GID ownership during extraction and VM execution using a rootless user namespace (`/etc/subuid`, `/etc/subgid`, `newuidmap`, `newgidmap`). Prevent archive extraction outside the rootfs.
-- [ ] **Base image.** Select Fedora or Debian slim with a shell, CA certificates, git and util-linux (`setpriv`).
-- [ ] **Codex image.** Verify and install the Linux release binary at `/usr/local/bin/codex`. Create `agent` (1000:1000, `/home/agent`). Set `Entrypoint` to `setpriv --reuid=1000 --regid=1000 --init-groups` and `Cmd` to `codex`, so `-- /bin/sh` also runs as `agent`. Cache by base image digest and Codex version; keep the cache immutable during execution.
-- [ ] **Guest identity.** Run the workload as `agent` rather than root. krun-init has no setting for the workload's user and always starts it as root, so the `setpriv` entrypoint drops privileges. v0.3 replaces this by starting the agent through the control channel with UID/GID 1000.
+## v0.2: Keep your work
 
-### Shared folder
+Running the same folder again gets you back into the same sandbox, with your files and changes, and `cp` brings results back to the host.
 
-- [ ] **Folder mount.** Attach a second virtio-fs device for `--dir` at `/home/agent/<folder name>` (`krun_fs_device_new`, `krun_init_builder_mount`). Omit the device without `--dir`.
-- [ ] **Folder ownership.** Present shared files as 1000:1000 in the guest and keep host-user ownership of guest-created files (`krun_fs_device_set_permission_semantics` with `LinuxSimplifiedFixedOwner`, `krun_fs_device_set_fixed_owner`). Verify it works inside the user namespace. `krun_init_builder_mount` takes no mount options, so there's no `nosuid`; with owner 1000 a setuid file only runs as `agent`.
+- [ ] Sandbox state | The first `run` of a folder creates a sandbox named after it (`demo`, or `demo-2` if taken) under `~/.local/share/temple-sbx/sandboxes/<name>/`, with its settings (target, host path), its own copy of `rootfs.img` (reflink with `FICLONE` on Btrfs/XFS, sparse copy elsewhere) and its `workspace.img`. The folder is copied only at creation; running the same folder again reuses the sandbox.
+- [ ] ls and rm | `ls` shows each sandbox's name, folder and whether it's running. `rm <name>` deletes a sandbox that isn't running, and `run --rm` deletes it when the shell exits.
+- [ ] One boot per sandbox | A lock (`flock`) in the sandbox directory makes a second `run` of a running sandbox fail with a clear message.
+- [ ] Control channel | Attach a vsock device without TSI and expose krun-init's control server as a Unix socket in a `0700` directory inside the sandbox (`krun_init_builder_control_socket`, `krun_init_config_apply_with_vsock`).
+- [ ] cp | `cp <name>:<path> <host path>` and the reverse move a tar stream through `exec_pipes`, running as `agent`. If the sandbox isn't running, `cp` boots it with krun-init's workload only waiting, copies, and powers it off with `krun_init_controller_signal_entrypoint`; the disk is never mounted on the host. Reject path and symlink escapes and skip `.git/hooks` in both directions, reusing the v0.1 path checks.
 
-**Release check:** `temple-sbx run codex --dir ~/demo -- /bin/sh` runs as `agent`, `/etc/shadow` is root-owned, and `/home/agent/demo` is writable with correct host ownership. Default execution starts Codex; exit stops the VM. Subsequent runs reuse the cached image. Missing host prerequisites produce clear errors.
+**Release check:** `run shell ~/demo`, create a file in the workspace and one in `/home/agent`, exit. `ls` shows `demo`. `run shell ~/demo` again: both files are still there, and new files in the host's `~/demo` are not copied in. A second `run shell ~/demo` while it runs is refused. `cp demo:/home/agent/workspace ./review` works both while running and after exit, without `.git/hooks`. `run --rm shell ~/tmp` leaves nothing behind, and `rm demo` removes the sandbox.
 
-**References:** [VM lifecycle][lifecycle], [krun-init][init], [OCI pipeline][goarch], [Preflight][preflight], [libkrun headers][headers].
+**References:** [krun-init][init], [VM lifecycle][lifecycle].
 
-## v0.2: Network and credentials
+## v0.3: Codex and network (preview)
 
-Codex and Claude Code reach their APIs without exposing real credentials to the guest.
+`temple-sbx run codex ~/demo` runs Codex with internet access. Not safe yet: the guest sees the real API key and can reach any public host.
 
-- [ ] **VMM subprocess.** Run libkrun in a hidden `temple-sbx vmm` subcommand, because `krun_vmm_run` exits the process when the VM stops. The `run` process stays in the foreground, runs the network stack (it becomes the helper in v0.3) and returns the VM's exit status. Reference: go-microvm's two-process architecture.
-- [ ] **Initial confinement.** Confine the `vmm` process in user and mount namespaces before using real credentials. Restrict filesystem access to the rootfs, shared folder, `/dev/kvm` and the libkrun/libkrunfw libraries. The `run` process, which handles guest traffic, stays unconfined until v0.4.
-- [ ] **Virtual networking.** Connect virtio-net to gvisor-tap-vsock in the `run` process via a Unix socket pair (`krun_net_device_new_unixstream_fd`). Enable guest DHCP (`krun_init_builder_dhcp`). Attach no vsock device with TSI flags, so there's no second way out.
-- [ ] **Egress allowlist.** Default-deny outbound traffic; allow agent API hosts and `--allow` entries. Enforce hostname policy, validate destination IPs against DNS, and reject direct-IP connections.
-- [ ] **Private destinations.** Block loopback, private, link-local and metadata addresses over IPv4 and IPv6. Validate the actual upstream destination regardless of DNS results.
-- [ ] **Network logs.** Record DNS queries and connections with timestamp, destination and allow/block result. Write per-run logs; stream with `--log-network`. Exclude credentials.
-- [ ] **Credential proxy.** Use a per-sandbox CA trusted by the guest. Terminate TLS for agent API hosts, replace placeholder credentials on the host and validate upstream certificates. Pass other allowed TLS traffic through without decryption.
-- [ ] **Agent logins.** Support existing host credentials and `temple-sbx login codex` for API keys and ChatGPT accounts. Refresh tokens on the host; verify subscription-token refresh through the proxy.
-- [ ] **Guest login setup.** Inject the CA, placeholder login files and permitted agent settings using `krun_fs_overlay_add_file`. Keep real credentials out of guest files, environments and logs.
-- [ ] **Claude Code image.** Reuse the Codex image preparation pipeline with Claude Code, its API allowlist, API keys and subscription login.
+- [ ] Base image | Add `images/base/Dockerfile` (`ubuntu:24.04` with `sudo`, `git`, `ca-certificates`, `curl`, `ripgrep`, `jq`, and `agent` `1000:1000` with passwordless `sudo`), publish it to `ghcr.io` for `amd64` and `arm64`, and switch `shell` to it.
+- [ ] VMM child | `run` starts libkrun in a hidden `temple-sbx vmm` child, because `krun_vmm_run` ends its process when the VM stops. `run` keeps the network stack and returns the exit code; if either process dies, the other exits (`PR_SET_PDEATHSIG`).
+- [ ] Virtual networking | Connect virtio-net to gvisor-tap-vsock in `run` through a socket pair (`krun_net_device_new_unixstream_fd`) and enable guest DHCP (`krun_init_builder_dhcp`). TCP and DNS only, IPv4 only, no TSI. Check first that gvisor-tap-vsock lets you filter outgoing connections.
+- [ ] Private destinations | Always block loopback, private, link-local and cloud metadata addresses on every upstream connection, whatever DNS returns.
+- [ ] API key | `secret set openai` stores the key on the host (mode `0600`) and passes it to Codex (`OPENAI_API_KEY`, or `~/.codex/auth.json` if Codex needs it). v0.4 replaces it with a placeholder token.
+- [ ] Codex image | On creation, download the latest Codex release, check it against the SHA256 GitHub publishes, and add it to the base image's tar stream at `/usr/local/bin/codex`. Cache by base digest and Codex version. Start it with `codex --dangerously-bypass-approvals-and-sandbox`.
 
-**Release check:** Both agents work with API-key and subscription authentication. Requests to `example.com` are blocked and logged. No real credentials appear in guest files, environments or outbound traffic before host-side substitution.
+**Release check:** `sudo` works in `run shell`. After `secret set openai`, `run codex ~/demo` works, Codex edits files in `/home/agent/workspace`, and `cp` brings them back. `curl https://example.com` works; `curl http://127.0.0.1` and `curl http://169.254.169.254` are blocked. Killing `run` also stops `vmm`.
 
-**References:** [Networking][network], [Security model][security], [Network provider][gonet], [krun-init][init].
+**References:** [Networking][network], [Network provider][gonet], [krun-init][init].
 
-## v0.3: Persistent sandboxes
+## v0.4: Allowlist and secrets
 
-Docker-like lifecycle commands, persistent rootfs and reconnectable terminals.
+The same `run codex`, now with all traffic except the agent's API blocked and the API key kept on the host.
 
-- [ ] **Sandbox state.** Store settings, rootfs, control socket, logs and process metadata under `~/.local/share/temple-sbx/sandboxes/<name>/`.
-- [ ] **Writable rootfs.** Copy the prepared rootfs on `create`; use reflinks on supported filesystems and fall back to a normal copy. Preserve the shared cache.
-- [ ] **Detached helper.** Run the helper in a separate session (`setsid`) with file logging. Retain networking and the VM after terminal exit. Record the PID and handle stale state after crashes.
-- [ ] **Guest control channel.** Add a vsock device with no TSI flags and expose krun-init's control server on it as a Unix socket only your user can open (`krun_init_builder_control_socket`, `krun_init_config_apply_with_vsock`).
-- [ ] **Agent started by the helper.** krun-init's own workload only waits. The helper starts the agent with `krun_init_controller_exec_tty` as UID/GID 1000 (`krun_init_exec_request_uid`, `_gid`), replacing the v0.1 `setpriv` entrypoint, and keeps the pseudo-terminal it runs on.
-- [ ] **Attach and detach.** `attach` connects your terminal to the agent's pseudo-terminal in the helper. Support terminal resizing (`SIGWINCH` through `krun_init_process_wait`) and Ctrl-P Ctrl-Q to detach.
-- [ ] **Agent exit.** When `krun_init_process_wait` returns, the helper saves the exit status and stops the VM.
-- [ ] **Agent activity.** Track `working` and `waiting for input` using Codex `notify` and Claude Code `Stop`/`Notification` hooks. Fall back to known lifecycle states when hooks are unavailable.
-- [ ] **Stop and start.** On `stop`, send `SIGTERM` to the agent through `krun_init_process_wait`'s signal descriptor, wait a few seconds, then stop the VM. Restore saved configuration and rootfs on `start`.
-- [ ] **List and remove.** Show name, image, folder and state with `ls`. Stop and delete sandboxes with `rm`.
-- [ ] **Offline cache lookup.** Persist tag-to-digest mappings for registry-unavailable runs.
+- [ ] Network allowlist | Block everything except the target's API host and hosts added with `policy allow network <pattern> [--sandbox <name>]` (all sandboxes, or one). Patterns: `example.com`, `*.example.com`, `**.example.com`, optional `:port`. Only allow IPs that temple-sbx's DNS returned for an allowed name, with matching TLS SNI. Rules are reread on each new connection, so changes apply live. Unit-test the matching.
+- [ ] policy ls and rm | `policy ls [--sandbox <name>]` lists the rules and where they apply; `policy rm network <pattern> [--sandbox <name>]` removes one.
+- [ ] Network log | Log DNS queries and connections (time, destination, allowed or blocked) per sandbox, shown with `policy log [--sandbox <name>]`. Never log credentials.
+- [ ] Sandbox CA | On creation, generate a CA (key stays on the host) and add its certificate to the system bundle in the sandbox's `rootfs.img` with `debugfs`. Check that Codex trusts it.
+- [ ] Placeholder key | Put a random placeholder where Codex reads its key (`OPENAI_API_KEY` or `~/.codex/auth.json`); the real key stays on the host.
+- [ ] TLS credential proxy | For the target's API host, `run` terminates TLS with the sandbox CA, verifies the upstream and swaps the placeholder for the real key. Other allowed TLS passes through untouched.
 
-**Release check:** Create two sandboxes, attach to one, give it a task and detach. `ls` shows `working`, then `waiting for input`. Close the terminal; the agent keeps running. Install a package, stop and start the sandbox (also after a host reboot), and the package is still there. `rm` removes the sandbox directory.
-
-**References:** [krun-init][init], [VM lifecycle][lifecycle], [Runner architecture][goarch], [Security model][security].
-
-## v0.4: Host isolation
-
-Complete and test confinement of the helper and VMM.
-
-- [ ] **Process confinement.** Isolate both processes using user and mount namespaces with `pivot_root`. Restrict host filesystem access to the sandbox directory, its shared folder, `/dev/kvm` (VMM only) and the libkrun/libkrunfw libraries. Deny VMM network access; restrict helper egress to permitted upstream traffic.
-- [ ] **Resource limits.** Limit descriptors, processes and memory using rlimits and systemd user cgroups where available.
-- [ ] **Minimal devices.** Attach only required virtio devices. Verify RNG and balloon requirements in `internal/krun`.
-- [ ] **Fail closed.** Refuse startup if required namespaces, UID mappings or resource limits cannot be established.
-
-**Release check:** From inside each process's namespaces, list the visible files and try a network connection: only the sandbox's own files are visible, the VMM has no network, and the helper reaches only allowed hosts. Remove your `/etc/subuid` entry (or break another setup step) and the sandbox refuses to start.
-
-**References:** [Security model][security], [VM lifecycle][lifecycle].
-
-## v0.5: Sandbox management
-
-- [ ] **Send a task.** Execute agent non-interactive commands via `send <name> "<task>"` and return output (`exec_pipes`).
-- [ ] **Desktop notifications.** Notify when an agent waits for input via freedesktop D-Bus.
-- [ ] **Live allowlist.** Apply and persist new allowed hosts via `allow <name> <host>` without restarting.
-- [ ] **Update configuration.** Change CPUs, memory and shared folder for the next start.
-- [ ] **Pause and resume.** Suspend and resume VM execution using `krun_vmm_handle`.
-- [ ] **Image maintenance.** Prepare new Codex versions with `agent update codex`; remove unreferenced cached rootfs with `prune`.
-
-**Release check:** Without attaching: send a task and get its output, get a desktop notification when the agent waits, allow a new host while it runs, change the memory and restart, pause and resume, update Codex and prune the old version.
-
-**References:** [krun-init][init], [VM lifecycle][lifecycle], [Runner architecture][goarch].
-
-## v0.6: Ports and local models
-
-- [ ] **Port publishing.** Forward host loopback TCP ports to guest services via `--publish <host port>:<guest port>`. Report port conflicts.
-- [ ] **Local model access.** Allow only the configured host endpoint via `--model-server <host:port>` and configure the agent's model provider. See [DESIGN.md](DESIGN.md#local-models).
-
-**Release check:** Published guest services are accessible on host loopback. Codex uses a host Ollama model; other local destinations remain blocked.
+**Release check:** Codex works with the placeholder. `curl https://example.com` is blocked and shows in `policy log`; `policy allow network example.com` makes it work without a restart. The real key never appears in the guest.
 
 **References:** [Networking][network], [Network provider][gonet].
 
-## v0.7: TUI
+## v0.5: Background sandboxes
 
-- [ ] **Sandbox dashboard.** Launch a Bubble Tea dashboard when invoked without arguments. Reuse CLI application logic for listing, state, create, start, stop, remove, attach and network logs.
+Sandboxes that keep working without a terminal, and show what their agent is doing: `create`, `run -d`, `run --name`, `stop`, `exec`, `inspect`.
 
-**Release check:** Sandbox lifecycle operations are available through both CLI and TUI.
+- [ ] Names and create | `--name` on `run` and `create`; `create` without a path starts with an empty workspace.
+- [ ] Background process | The sandbox process always runs detached (`setsid`, file logging) and your terminal connects to it over a socket in the sandbox's `0700` directory. `run` stops the sandbox when the terminal disconnects; `run -d` keeps it running. The v0.2 lock tells whether a sandbox is running.
+- [ ] Agent session | krun-init's own workload only waits. The sandbox process starts the agent as `1000:1000` with `krun_init_controller_exec_tty` (`krun_init_exec_request_uid`, `_gid`), replacing the v0.1 `setpriv` wrapper. Arguments after `--` go to the agent (`run -d codex ~/demo -- exec "fix the tests"`).
+- [ ] Reconnect | `run --name <name>` on a running sandbox attaches your terminal to the agent; the newest terminal takes over. Resizes are forwarded (`SIGWINCH` through `krun_init_process_wait`), and attaching triggers a redraw. Closing the terminal leaves a `-d` sandbox running.
+- [ ] Activity states | Codex's `notify` hook tells the sandbox process when a turn ends, so `ls` shows `working`, `waiting for input`, `exited (<code>)` or `stopped`.
+- [ ] Stop | `stop` sends the agent `SIGTERM`, ends the waiter (`krun_init_controller_signal_entrypoint`) so krun-init powers off, and kills `vmm` after a timeout; the disks are kept. The same happens when the agent exits. `rm` stops a running sandbox first.
+- [ ] Exec | `exec -it <name> <cmd>` runs another process in the guest (`exec_tty`, or `exec_pipes` without `-t`).
+- [ ] inspect | `inspect` shows a sandbox's full settings.
 
-## v0.8: macOS
+**Release check:** `create --name dev codex ~/demo`, `run -d --name dev`, then `run --name dev`, give Codex a task and close the terminal. `ls` shows `working`, then `waiting for input`. `exec -it dev bash` opens a shell next to it. `stop dev` frees the VM, and `run --name dev` (also after a reboot) brings it back with its files. `run -d codex ~/demo -- exec "…"` ends as `exited (0)`.
 
-- [ ] **Apple Silicon build.** Build against libkrun's HVF backend and sign with the Hypervisor entitlement.
-- [ ] **macOS isolation.** Establish host process confinement using macOS-supported mechanisms. Preserve shared-folder ownership, network policy and credential isolation.
+**References:** [krun-init][init], [VM lifecycle][lifecycle], [Runner architecture][goarch].
 
-**Release check:** The v0.7 workflow works on Apple Silicon. Document the macOS security model in DESIGN.md.
+## v0.6: Host isolation
 
-**References:** [Building libkrun][build], [Security model][security], [libkrun headers][headers].
+- [ ] Process confinement | Run `run` and `vmm` in their own user, mount, network, PID and IPC namespaces with `pivot_root`. `vmm` only gets `/dev/kvm` and its disk images (opened beforehand and passed in) and has no network; `run` only sees its sandbox directory and reaches only allowed hosts.
+- [ ] Dedicated UID | Map `vmm` to an unprivileged subordinate UID (`/etc/subuid`, `newuidmap`) instead of your own, as libkrun's security model recommends.
+- [ ] Syscall and resource limits | A seccomp filter for both processes, `setrlimit` caps (open files, processes, memory), and VM CPU and RAM limits.
+- [ ] Minimal devices, fails closed | Attach only the devices the guest needs and refuse to start if any namespace, mapping, filter or limit can't be set up.
+
+**Release check:** `/proc/<pid>/root` of both processes shows only sandbox files, `vmm` has no network, `run` reaches only allowed hosts, and breaking `/etc/subuid` makes the sandbox refuse to start.
+
+**References:** [Security model][security], [VM lifecycle][lifecycle].
+
+## v0.7: Claude Code and logins
+
+- [ ] Claude Code image | Add the `claude` target like `codex`: verified official binary, `--dangerously-skip-permissions`, Anthropic API allowlist, `secret set anthropic`, and its `Stop`/`Notification` hooks for the activity states.
+- [ ] Subscription logins | Reuse the host's ChatGPT or Claude login instead of an API key, refreshing tokens on the host; the guest only gets placeholder login files.
+- [ ] Agent settings | Copy allowed agent settings (`AGENTS.md`, `CLAUDE.md`, skills) into the guest one by one, never the whole `~/.codex` or `~/.claude`.
+- [ ] Updates | Change CPUs and memory for the next run, and prepare new agent versions with `agent update`.
+
+**Release check:** Codex and Claude Code both work with a subscription login.
+
+**References:** [krun-init][init], [libkrun headers][headers].
+
+## v0.8: Ports and local models
+
+- [ ] Port publishing | `--publish <host port>:<guest port>` forwards a host loopback port to a guest service and reports conflicts clearly.
+- [ ] Local model server | `--model-server <host:port>` sets the agent's provider URL and lets `run` forward to that one host endpoint. The guest still can't reach any local address itself.
+
+**Release check:** A web server in the sandbox is reachable on host `127.0.0.1:<port>`; Codex and Claude Code use a host Ollama server while other `127.0.0.1` ports stay blocked.
+
+**References:** [Networking][network], [Network provider][gonet].
+
+## v0.9: Notifications and TUI
+
+- [ ] Notifications | Desktop notifications (freedesktop D-Bus) when an agent waits for input.
+- [ ] Sandbox dashboard | `temple-sbx` without arguments opens a Bubble Tea dashboard: list and state, create, run, remove, and the live network log.
+- [ ] Cache maintenance | Save tag-to-digest mappings for offline runs; `prune` removes cached images no sandbox uses.
+
+**Release check:** A notification appears when an agent waits; the full sandbox lifecycle works from both the CLI and the dashboard; `prune` frees unused cache space.
 
 ## v1.0: Stable
 
-- [ ] **Bundled libraries.** Ship libkrun and libkrunfw alongside the binary (`$ORIGIN/lib` on Linux), without system-wide dependencies on those libraries.
-- [ ] **`install.sh`.** `curl -fsSL <url>/install.sh | sh` detects OS/architecture, downloads and verifies the release, extracts it into `~/.local/lib/temple-sbx/<version>/` and points `~/.local/bin/temple-sbx` at it. Running it again upgrades. No root required; check Linux KVM access at the end.
-- [ ] **Upgrade-safe sandboxes.** Running helpers keep using the version directory they started from until the sandbox restarts. Remove an old version directory once no running helper uses it.
-- [ ] **Update notifications.** Check for newer releases at most daily and print the install/upgrade command.
-- [ ] **Stable interfaces.** Freeze CLI and settings interfaces; migrate older settings files automatically.
-- [ ] **Documentation.** Cover installation, first sandbox, logins, allowlists and troubleshooting.
-- [ ] **Security review.** Review and regression-test shared folders, image extraction, host confinement, network policy, credential proxy and control sockets.
+- [ ] Bundled runtime | Ship libkrun and libkrun_init (built with `BLK=1 NET=1`) and `libkrunfw.so.6` next to the binary (`$ORIGIN/lib`), plus `mke2fs` and `debugfs` or a clear install hint.
+- [ ] install.sh | `curl -fsSL https://github.com/giuliog97/temple-sbx/releases/latest/download/install.sh | sh` detects the architecture, verifies checksums, installs into `~/.local/lib/temple-sbx/<version>/` with `~/.local/bin/temple-sbx` pointing at it, needs no root, and checks KVM access. Running it again upgrades.
+- [ ] Upgrade-safe sandboxes | A running `run` process keeps using the version it started with until the sandbox runs again; unused old versions are deleted.
+- [ ] Update checks and docs | Check for a newer release at most once a day, freeze the CLI and settings format (with migration), and document installation, secrets, policy and troubleshooting.
+- [ ] Security review | Regression tests for disk image building, `cp` path handling, confinement, DNS/IP egress blocking, SNI/`Host` checks and control socket permissions.
 
-**Release check:** `curl -fsSL <url>/install.sh | sh` installs on a clean machine without libkrun. Upgrades preserve running sandboxes until restart. Security regression tests pass.
+**Release check:** `install.sh` installs on a clean machine without libkrun; upgrading leaves running sandboxes alone until they run again; all security regression tests pass.
 
-**References:** [Building libkrun][build], [Security model][security].
+## After 1.0
 
-## Maybe later
-
-- Automatic startup via systemd user units.
+- macOS on Apple Silicon: build against libkrun's HVF backend, sign with `com.apple.security.hypervisor`, and confine `run` and `vmm` with Seatbelt profiles.
+- Pause and resume through `krun_vmm_handle_pause` and `_resume`.
+- Start sandboxes on login with a systemd user unit.
 - Scoped credentials for private Git repositories.
-- Disk images via virtio-blk (`krun_block_device_new`).
-- Guest-local inference via virtio-gpu, subject to performance and security requirements.
-
-## References
-
-The vendored libkrun revision is authoritative for API availability. go-microvm is an architectural reference rather than a source of 2.x bindings.
+- Local inference inside the VM over virtio-gpu, if performance and the added attack surface are acceptable.
 
 [lifecycle]: ../deps/libkrun/docs/vm-lifecycle.md
 [init]: ../deps/libkrun/docs/init.md
@@ -164,5 +160,4 @@ The vendored libkrun revision is authoritative for API availability. go-microvm 
 [build]: ../deps/libkrun/docs/building.md
 [headers]: ../deps/libkrun/include
 [goarch]: https://github.com/stacklok/go-microvm/blob/main/docs/ARCHITECTURE.md
-[preflight]: https://github.com/stacklok/go-microvm/tree/main/preflight
 [gonet]: https://github.com/stacklok/go-microvm/tree/main/net

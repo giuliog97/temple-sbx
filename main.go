@@ -1,6 +1,4 @@
-// temple-sbx boots a Fedora container image as a microVM and runs /bin/sh in it.
-//
-// Image pull and cache: internal/image. VM setup: internal/krun.
+// temple-sbx boots an Ubuntu container image as a libkrun microVM and runs a shell in it.
 package main
 
 import (
@@ -10,27 +8,28 @@ import (
 	"github.com/giuliog97/temple-sbx/internal/krun"
 )
 
-const ref = "registry.fedoraproject.org/fedora:latest"
+const ref = "docker.io/library/ubuntu:24.04"
 
 func main() {
 	log.SetFlags(0)
 	log.SetPrefix("[temple-sbx] ")
 
-	rootfs, err := image.Pull(ref)
+	b, err := image.Pull(ref)
 	if err != nil {
 		log.Fatalf("Failed to prepare image: %v", err)
 	}
 
 	cfg := krun.Config{
-		RootfsDir: rootfs,
-		Args:      []string{"/bin/sh"},
+		RootfsDir: b.Rootfs,
+		Args:      []string{"/bin/bash"},
+		Env:       b.Env,
 		VCPUs:     2,
-		RAMMiB:    1024}
+		RAMMiB:    1024,
+	}
 
 	log.Printf("Booting (%d vCPUs, %d MiB)...", cfg.VCPUs, cfg.RAMMiB)
 
 	if err := krun.Run(cfg); err != nil {
 		log.Fatalf("Failed to start VM: %v", err)
 	}
-
 }
