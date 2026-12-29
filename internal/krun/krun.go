@@ -6,7 +6,6 @@ package krun
 /*
 #cgo pkg-config: libkrun libkrun_init
 
-#include <stdlib.h>
 #include <libkrun.h>
 #include <libkrun_init.h>
 */
@@ -23,7 +22,7 @@ type Config struct {
 	RAMMiB    uint32
 }
 
-// Run builds and boots the VM. It only returns if setup fails.
+// Run builds and boots the VM. It only returns on error.
 func Run(cfg Config) error {
 	payload, err := loadPayload()
 	if err != nil {
@@ -45,8 +44,7 @@ func Run(cfg Config) error {
 		return err
 	}
 
-	C.krun_vmm_run(vmm)
-	return nil
+	return runVMM(vmm)
 }
 
 // loadPayload loads the guest kernel bundled in libkrunfw.
@@ -59,21 +57,21 @@ func loadPayload() (C.KrunPayload, error) {
 	return payload, nil
 }
 
-// setupInit injects krun-init (args + env) into a new overlay and the payload's cmdline.
+// setupInit injects krun-init (args and env) into a new overlay and the payload's cmdline.
 func setupInit(cfg Config, payload C.KrunPayload) (C.KrunFsOverlay, error) {
 	var ie C.KrunInitError
 	b := C.krun_init_config_builder()
 
 	for _, a := range cfg.Args {
-		C.krun_init_builder_arg(&b, str(a))
+		C.krun_init_builder_arg(b, str(a))
 	}
 
 	for _, v := range cfg.Env {
-		C.krun_init_builder_env_var(&b, str(v))
+		C.krun_init_builder_env_var(b, str(v))
 	}
 
-	C.krun_init_builder_workdir(&b, str("/"))
-	initConfig := C.krun_init_builder_build(&b)
+	C.krun_init_builder_workdir(b, path("/"))
+	initConfig := C.krun_init_builder_build(b)
 
 	overlay := C.krun_fs_overlay_new()
 	if r := C.krun_init_config_apply(initConfig, overlay, payload, &ie); r != C.KRUN_RESULT_SUCCESS {
@@ -104,7 +102,7 @@ func newConsole() (C.KrunConsoleDevice, error) {
 // newDevices creates the virtio devices for the VM: console, rootfs, rng and balloon.
 func newDevices(rootfsDir string, overlay C.KrunFsOverlay) (C.KrunMmioDeviceManager, error) {
 	var e C.KrunError
-	rootfs := C.krun_fs_device_new(str("/dev/root"), str(rootfsDir), &e)
+	rootfs := C.krun_fs_device_new(str("/dev/root"), path(rootfsDir), &e)
 	if rootfs == nil {
 		return nil, vmmErr("create rootfs device", 0, e)
 	}
@@ -142,16 +140,16 @@ func newDevices(rootfsDir string, overlay C.KrunFsOverlay) (C.KrunMmioDeviceMana
 func buildVMM(cfg Config, payload C.KrunPayload, devices C.KrunMmioDeviceManager) (C.KrunVmm, error) {
 	var e C.KrunError
 	b := C.krun_vmm_builder_new()
-	if r := C.krun_vmm_builder_vcpus(&b, C.uint8_t(cfg.VCPUs), &e); r != C.KRUN_RESULT_SUCCESS {
+	if r := C.krun_vmm_builder_vcpus(b, C.uint8_t(cfg.VCPUs), &e); r != C.KRUN_RESULT_SUCCESS {
 		return nil, vmmErr("set vCPUs", r, e)
 	}
-	if r := C.krun_vmm_builder_ram_mib(&b, C.uint32_t(cfg.RAMMiB), &e); r != C.KRUN_RESULT_SUCCESS {
+	if r := C.krun_vmm_builder_ram_mib(b, C.uint32_t(cfg.RAMMiB), &e); r != C.KRUN_RESULT_SUCCESS {
 		return nil, vmmErr("set RAM", r, e)
 	}
-	C.krun_vmm_builder_payload(&b, payload)
-	C.krun_vmm_builder_devices(&b, C.KrunDeviceManager(devices))
+	C.krun_vmm_builder_payload(b, payload)
+	C.krun_vmm_builder_devices(b, C.KrunDeviceManager(devices))
 
-	vmm := C.krun_vmm_builder_build(&b, &e)
+	vmm := C.krun_vmm_builder_build(b, &e)
 	if vmm == nil {
 		return nil, vmmErr("build VM", 0, e)
 	}
@@ -159,9 +157,23 @@ func buildVMM(cfg Config, payload C.KrunPayload, devices C.KrunMmioDeviceManager
 	return vmm, nil
 }
 
-// str converts a Go string to a KrunStr (never freed; libkrun copies it).
+// runVMM boots the VM and exits the process when the guest stops (it returns if the VM fails to start).
+func runVMM(vmm C.KrunVmm) error {
+	var e C.KrunError
+	if r := C.krun_vmm_run_and_exit(vmm, &e); r != C.KRUN_RESULT_SUCCESS {
+		return vmmErr("run VM", r, e)
+	}
+	return nil
+}
+
+// str converts a Go string to a KrunStr (never freed!).
 func str(s string) C.KrunStr {
 	return C.KrunStr{data: C.CString(s), len: C.size_t(len(s))}
+}
+
+// path converts a Go string to a KrunPath (never freed!).
+func path(s string) C.KrunPath {
+	return C.KrunPath{data: (*C.uint8_t)(C.CBytes([]byte(s))), len: C.size_t(len(s))}
 }
 
 // vmmErr turns a failed libkrun call into a Go error and destroys e.
